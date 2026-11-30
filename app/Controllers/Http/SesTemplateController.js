@@ -14,6 +14,16 @@ AWS.config.update({
   region: region,
 });
 
+// Templates are read and saved with the SES v2 API. The v1 getTemplate call returns
+// emojis outside the basic Unicode range as backslash-u escape text, and saving that
+// text back stores the escape code in the template instead of the emoji.
+// v1 and v2 share the same template store.
+const toTemplateContent = (body) => ({
+  Subject: body.SubjectPart,
+  Html: body.HtmlPart,
+  Text: body.TextPart,
+});
+
 class SesTemplateController {
   getDynamicFields(contentStr) {
     // a helper function which will convert a string into an array of any mustache dynamic fields
@@ -33,172 +43,132 @@ class SesTemplateController {
   async createTemplate({ request, response }) {
     const requestBody = request.post();
 
-    const ses = new AWS.SES();
+    const sesv2 = new AWS.SESV2();
 
     const params = {
-      Template: {
-        TemplateName: requestBody.TemplateName /* required */,
-        HtmlPart: requestBody.HtmlPart,
-        SubjectPart: requestBody.SubjectPart,
-        TextPart: requestBody.TextPart,
-      },
+      TemplateName: requestBody.TemplateName /* required */,
+      TemplateContent: toTemplateContent(requestBody),
     };
 
-    await new Promise((resolve, reject) => {
-      //do async AWS createTemplate
-      ses.createTemplate(params, function (err, data) {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(data);
-        }
-      });
-    })
-      .then(response.send(200, "Created"))
-      .catch((err) => {
-        response.status(500);
-        response.send(err);
-      });
+    try {
+      await sesv2.createEmailTemplate(params).promise();
+      response.send(200, "Created");
+    } catch (err) {
+      response.status(500);
+      response.send(err);
+    }
   }
 
   async listTemplates({ request, response }) {
-    const requestParams = request.get();
+    const sesv2 = new AWS.SESV2();
 
-    const ses = new AWS.SES();
+    try {
+      // v2 returns templates in pages, so keep fetching until there is no NextToken
+      const templates = [];
+      let nextToken;
+      do {
+        const page = await sesv2
+          .listEmailTemplates({ PageSize: 100, NextToken: nextToken })
+          .promise();
+        templates.push(...page.TemplatesMetadata);
+        nextToken = page.NextToken;
+      } while (nextToken);
 
-    await new Promise((resolve, reject) => {
-      ses.listTemplates(
-        { MaxItems: requestParams.MaxItems || 5000 },
-        function (err, data) {
-          if (err) {
-            reject(err);
-          } else {
-            resolve(data);
-          }
-        }
-      );
-    })
-      .then((data) => {
-        response.status(200);
-        response.send({ items: data });
-      })
-      .catch((err) => {
-        response.status(500);
-        response.send(err);
+      // return the same shape as the v1 API, which the frontend expects
+      response.status(200);
+      response.send({
+        items: {
+          TemplatesMetadata: templates.map((t) => ({
+            Name: t.TemplateName,
+            CreatedTimestamp: t.CreatedTimestamp,
+          })),
+        },
       });
+    } catch (err) {
+      response.status(500);
+      response.send(err);
+    }
   }
 
   async getTemplate({ request, response }) {
     const requestParams = request.params;
-    const requestQueryParams = request.get();
 
-    const ses = new AWS.SES();
+    const sesv2 = new AWS.SESV2();
 
     const params = {
       TemplateName: requestParams.TemplateName,
     };
 
-    await new Promise((resolve, reject) => {
-      ses.getTemplate(params, function (err, data) {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(data);
-        }
-      });
-    })
-      .then((data) => {
-        console.log("getTemplate data: ", data);
-        response.status(200);
+    try {
+      const data = await sesv2.getEmailTemplate(params).promise();
+      console.log("getTemplate data: ", data);
+      response.status(200);
 
-        // get dynamic fields to return to the FE
-        const { SubjectPart, TextPart, HtmlPart } = data.Template;
+      // return the same shape as the v1 API, which the frontend expects
+      const { Subject, Html, Text } = data.TemplateContent;
+      const template = {
+        TemplateName: data.TemplateName,
+        SubjectPart: Subject,
+        HtmlPart: Html,
+        TextPart: Text,
+      };
 
-        // get 'SubjectPart', 'HtmlPart', 'TextPart' dynamic fields
-        let dynamicFieldsArr = [];
-        dynamicFieldsArr = [
-          ...dynamicFieldsArr,
-          ...this.getDynamicFields(SubjectPart),
-        ]; // SubjectPart
-        dynamicFieldsArr = [
-          ...dynamicFieldsArr,
-          ...this.getDynamicFields(TextPart),
-        ]; // TextPart
-        dynamicFieldsArr = [
-          ...dynamicFieldsArr,
-          ...this.getDynamicFields(HtmlPart),
-        ]; // HtmlPart
+      // get 'SubjectPart', 'HtmlPart', 'TextPart' dynamic fields
+      let dynamicFieldsArr = [];
+      dynamicFieldsArr = [
+        ...dynamicFieldsArr,
+        ...this.getDynamicFields(Subject),
+      ]; // SubjectPart
+      dynamicFieldsArr = [...dynamicFieldsArr, ...this.getDynamicFields(Text)]; // TextPart
+      dynamicFieldsArr = [...dynamicFieldsArr, ...this.getDynamicFields(Html)]; // HtmlPart
 
-        dynamicFieldsArr = Array.from(new Set(dynamicFieldsArr)); // removes any dupes
+      dynamicFieldsArr = Array.from(new Set(dynamicFieldsArr)); // removes any dupes
 
-        data.Template["dynamicFields"] = dynamicFieldsArr; // add the dynamicFields to the payload
-        response.send({ data: data.Template });
-      })
-      .catch((err) => {
-        response.status(500);
-        response.send(err);
-      });
+      template["dynamicFields"] = dynamicFieldsArr; // add the dynamicFields to the payload
+      response.send({ data: template });
+    } catch (err) {
+      response.status(500);
+      response.send(err);
+    }
   }
 
   async updateTemplate({ request, response }) {
     const requestBody = request.post();
 
-    const ses = new AWS.SES();
+    const sesv2 = new AWS.SESV2();
 
     const params = {
-      Template: {
-        TemplateName: requestBody.TemplateName /* required */,
-        HtmlPart: requestBody.HtmlPart,
-        SubjectPart: requestBody.SubjectPart,
-        TextPart: requestBody.TextPart,
-      },
+      TemplateName: requestBody.TemplateName /* required */,
+      TemplateContent: toTemplateContent(requestBody),
     };
 
     console.log("Updating template with params: ", params);
 
-    await new Promise((resolve, reject) => {
-      ses.updateTemplate(params, function (err, data) {
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      });
-    })
-      .then((data) => {
-        response.send(200);
-      })
-      .catch((err) => {
-        response.status(500);
-        response.send(err);
-      });
+    try {
+      await sesv2.updateEmailTemplate(params).promise();
+      response.send(200);
+    } catch (err) {
+      response.status(500);
+      response.send(err);
+    }
   }
 
   async deleteTemplate({ request, response }) {
     const requestParams = request.params;
-    const requestQueryParams = request.get();
 
-    const ses = new AWS.SES();
+    const sesv2 = new AWS.SESV2();
 
-    await new Promise((resolve, reject) => {
-      const params = {
-        TemplateName: requestParams.TemplateName /* required */,
-      };
-      ses.deleteTemplate(params, function (err, data) {
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      });
-    })
-      .then((data) => {
-        response.send(200);
-      })
-      .catch((err) => {
-        response.status(500);
-        response.send(err);
-      });
+    const params = {
+      TemplateName: requestParams.TemplateName /* required */,
+    };
+
+    try {
+      await sesv2.deleteEmailTemplate(params).promise();
+      response.send(200);
+    } catch (err) {
+      response.status(500);
+      response.send(err);
+    }
   }
 
   async sendTemplate({ request, response }) {
